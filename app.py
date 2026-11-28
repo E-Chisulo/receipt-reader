@@ -16,6 +16,8 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 from PIL import Image, ImageOps
 
+from vendors import VendorBook
+
 APP_DIR = Path.home() / "ReceiptReader"
 WORKBOOK_PATH = Path(os.environ.get("RECEIPT_READER_XLSX", APP_DIR / "receipts.xlsx"))
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
@@ -46,6 +48,7 @@ TRANSFER_HEADERS = ["transfer_id", "logged_at", "date", "amount", "currency", "f
 ACCOUNTS = ["FNB", "Zanaco", "Stanbic", "Standard Bank", "Airtel Money", "MTN Money", "Cash", "Other"]
 
 MEMORY_FILE = APP_DIR / "merchant_memory.json"
+VENDORS_FILE = APP_DIR / "vendors.json"
 WORKBOOK_LOCK = FileLock(str(APP_DIR / "receipts.xlsx.lock"), timeout=30)
 APP_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -191,6 +194,7 @@ def image_to_jpeg_bytes(image_bytes: bytes) -> bytes:
 def ollama_extract(jpeg_bytes: bytes) -> dict:
     categories_list = ", ".join(PREDEFINED_CATEGORIES)
     memory_section = memory_prompt_section()
+    vendor_section = VendorBook(VENDORS_FILE).prompt_section()
     prompt = f"""
 Read this receipt carefully. Return ONLY a valid JSON object, no markdown.
 Do not guess unreadable values: use null for unknown values and include them in
@@ -241,16 +245,23 @@ Rules:
   haircut/grooming → Barber. If none fit clearly, use Other.
   For item-level "category", use the same list to classify each line item individually.
 {memory_section}
+
+{vendor_section}
 """
+    # The instructions go in a system message ahead of the photo. They are the same from one
+    # receipt to the next, so Ollama can reuse that part of the prompt instead of re-reading it.
     payload = {
         "model": MODEL,
         "stream": False,
         "format": "json",
-        "messages": [{
-            "role": "user",
-            "content": prompt,
-            "images": [base64.b64encode(jpeg_bytes).decode("ascii")]
-        }],
+        "messages": [
+            {"role": "system", "content": prompt},
+            {
+                "role": "user",
+                "content": "Read this receipt and return the JSON.",
+                "images": [base64.b64encode(jpeg_bytes).decode("ascii")],
+            },
+        ],
         "options": {"temperature": 0, "num_ctx": 8192}
     }
     try:
@@ -476,433 +487,522 @@ def to_display_frame(data):
     } for x in items if isinstance(x, dict)])
 
 
-st.set_page_config(page_title="Receipt Reader", page_icon="🧾", layout="wide")
+DATE_FORMATS = (
+    "%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M",
+    "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y",
+    "%d %b %Y", "%d %B %Y", "%d %b %y", "%d %b, %Y", "%b %d, %Y",
+)
+KWACHA_ALIASES = {"K", "KWACHA", "ZAMBIAN KWACHA", "ZMK", "ZM", "ZMW"}
+
+
+def parse_receipt_date(value):
+    """Best-effort parse of the date formats receipts use. Day comes before month, as in Zambia."""
+    if not value:
+        return None
+    text = str(value).strip().replace("'", "")
+    for fmt in DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def normalise_currency(value):
+    text = str(value or "").strip().upper()
+    return CURRENCY_DEFAULT if not text or text in KWACHA_ALIASES else text
+
+
+def money(currency, amount):
+    return f"{currency} {amount:,.2f}" if amount is not None else "—"
+
+
+@st.cache_data(ttl=600, max_entries=8)
+def load_sheet(path: str, mtime: float, sheet: str) -> pd.DataFrame:
+    # mtime is part of the cache key, so a saved receipt shows up straight away.
+    return pd.read_excel(path, sheet_name=sheet)
+
+
+def workbook_sheet(sheet: str) -> pd.DataFrame:
+    return load_sheet(str(WORKBOOK_PATH), WORKBOOK_PATH.stat().st_mtime, sheet)
+
+
+def previous_receipt():
+    """The most recently saved receipt (last row of Receipts), used to keep the paper pile in date order."""
+    try:
+        df = workbook_sheet("Receipts")
+    except Exception:
+        return None
+    if df.empty:
+        return None
+    row = df.iloc[-1]
+    raw = row.get("receipt_date")
+    when = raw.date() if hasattr(raw, "date") else parse_receipt_date(raw)
+    merchant = row.get("merchant")
+    return {
+        "merchant": "Unknown vendor" if pd.isna(merchant) else str(merchant),
+        "date": when,
+        "date_text": when.strftime("%-d %b %Y") if when else str(raw),
+        "amount": money(normalise_currency(row.get("currency")), num(row.get("total"))),
+    }
+
+
+def show_previous(prev, new_date=None):
+    """One line naming the previous receipt; with new_date, also where the new one goes in the pile."""
+    if not prev:
+        return
+    st.markdown(f":material/history: Previous: **{prev['date_text']}** · {prev['merchant']} · {prev['amount']}")
+    if new_date and prev["date"]:
+        days = (new_date - prev["date"]).days
+        if days < 0:
+            st.badge(f"{-days} day{'s' if days != -1 else ''} earlier than previous",
+                     icon=":material/arrow_downward:", color="orange")
+        elif days == 0:
+            st.badge("Same day as previous", icon=":material/drag_handle:", color="blue")
+        else:
+            st.badge(f"{days} day{'s' if days != 1 else ''} later than previous",
+                     icon=":material/arrow_upward:", color="green")
+
+
+def learn_vendor(saved: dict, result: dict):
+    """Add a saved receipt to the vendor list: new vendor, new spelling, amount and category."""
+    vendor = result.get("vendor") or {}
+    try:
+        with WORKBOOK_LOCK:
+            book = VendorBook(VENDORS_FILE)
+            book.record(saved.get("merchant"), read_as=vendor.get("read_as") or result["data"].get("merchant"),
+                        total=num(saved.get("total")), category=saved.get("category"),
+                        receipt_date=saved.get("receipt_date"))
+            book.save()
+    except Exception as e:  # the receipt is already saved; the list can catch up next time
+        st.toast(f"Vendor list not updated: {e}", icon=":material/warning:")
+
+
+def reset_capture():
+    """Clear the current receipt and give the uploader a fresh key so the next photo starts clean."""
+    st.session_state.pop("last_receipt", None)
+    st.session_state.pop("last_processed_digest", None)
+    st.session_state["capture_key"] += 1
+
+
+def speak(text: str):
+    st.html(
+        f"""<script>
+        var u = new SpeechSynthesisUtterance({json.dumps(text)});
+        u.rate = 0.95;
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(u);
+        </script>""",
+        unsafe_allow_javascript=True,
+    )
+
+
+st.set_page_config(page_title="Receipt Reader", page_icon=":material/receipt_long:", layout="centered")
 st.markdown("""
 <style>
-/* Camera widget container */
-[data-testid="stCameraInput"] > div {
-    width: 100% !important;
-}
-/* The inner box that holds the video */
-[data-testid="stCameraInput"] > div > div {
+/* Mac camera: make the live preview tall enough to frame a receipt. */
+[data-testid="stCameraInput"] > div { width: 100% !important; }
+[data-testid="stCameraInput"] > div > div,
+[data-testid="stCameraInput"] video,
+[data-testid="stCameraInput"] canvas {
     width: 100% !important;
     aspect-ratio: 3 / 4 !important;
     height: auto !important;
     min-height: 60vh !important;
 }
-/* The video element itself */
-[data-testid="stCameraInput"] video {
-    width: 100% !important;
-    height: 100% !important;
-    aspect-ratio: 3 / 4 !important;
-    object-fit: cover !important;
-    border-radius: 8px;
-    min-height: 60vh !important;
-}
-/* Canvas used for capture */
-[data-testid="stCameraInput"] canvas {
-    width: 100% !important;
-    aspect-ratio: 3 / 4 !important;
-    min-height: 60vh !important;
+[data-testid="stCameraInput"] video { object-fit: cover !important; border-radius: 8px; }
+/* iPhone Safari zooms into any field whose text is under 16px. Keep fields at 16px on touch screens. */
+/* The date field is three editable spans (day / month / year), not an <input>, so name those too. */
+@media (pointer: coarse) {
+    input, textarea, select,
+    [contenteditable="true"], [role="spinbutton"] { font-size: 16px !important; }
 }
 </style>
 """, unsafe_allow_html=True)
-st.title("🧾 Receipt Reader")
-st.caption("Local receipt extraction • Ollama vision model • Excel workbook on this Mac")
+# Backstop for any field the CSS misses: maximum-scale=1 stops Safari's zoom-on-focus.
+# iOS still allows pinch-zoom with this setting.
+st.html(
+    """<script>
+    var vp = document.querySelector('meta[name=viewport]');
+    if (vp && vp.content.indexOf('maximum-scale') === -1) { vp.content += ', maximum-scale=1'; }
+    </script>""",
+    unsafe_allow_javascript=True,
+)
+
+st.session_state.setdefault("capture_key", 0)
+st.session_state.setdefault("auto_mode", False)
+
+
+def remember_auto_mode():
+    # Widget state is dropped while the toggle is hidden, so keep the choice in a plain key.
+    st.session_state["auto_mode"] = st.session_state["auto_mode_toggle"]
 
 with st.sidebar:
-    st.subheader("Settings")
+    st.subheader("Settings", anchor=False)
     workbook_text = st.text_input("Excel workbook path", str(WORKBOOK_PATH))
     model_text = st.text_input("Ollama model", MODEL)
-    st.caption("Default model: qwen2.5vl:3b")
-    st.caption("Images are processed locally by Ollama. No cloud AI API is used.")
-    st.divider()
-    auto_mode = st.toggle("⚡ Auto Mode", value=st.session_state.get("auto_mode", False),
-                          help="Reads receipt the moment a photo is taken — no button needed.")
-    st.session_state["auto_mode"] = auto_mode
-    if auto_mode:
-        st.caption("Photo → AI reads → you approve (or it saves automatically).")
-    st.divider()
-    st.write("**Automatic-save policy**")
-    st.write("Saves only when the model score is ≥ 0.85 and required fields and arithmetic checks pass.")
-    st.caption("Model confidence is an estimate, not a calibrated probability.")
+    st.caption("Default model: qwen2.5vl:3b. Images are read on this Mac by Ollama; no cloud AI is used.")
+    st.markdown("**Automatic saving**")
+    st.caption(
+        f"A receipt saves by itself only when the model's confidence is at least {AUTO_SAVE_SCORE:.0%} "
+        f"and the required fields and sums check out. Anything else waits for you. Confidence is an estimate."
+    )
 
 WORKBOOK_PATH = Path(workbook_text).expanduser()
 MODEL = model_text.strip() or MODEL
 ensure_workbook(WORKBOOK_PATH)
 
-tab_upload, tab_cam, tab_finance = st.tabs(["📷 Take Photo", "🖥️ Mac Camera", "💰 Deposits & Transfers"])
-with tab_upload:
-    st.caption("Tap **Browse** → **Take Photo** for best focus and quality using your iPhone camera.")
-    uploaded = st.file_uploader("Receipt image", type=["jpg", "jpeg", "png", "webp", "heic"], label_visibility="collapsed")
-    image_file = None
-    from_upload = False
-    if uploaded is not None:
-        image_file = uploaded
-        from_upload = True
-with tab_cam:
-    cam_img = st.camera_input("Capture receipt with your Mac camera")
-    if cam_img is not None:
-        image_file = cam_img
-        from_upload = False
+st.title("Receipt reader", icon=":material/receipt_long:", anchor=False)
+
+MODES = {
+    "scan": ":material/photo_camera: Scan",
+    "camera": ":material/videocam: Camera",
+    "money": ":material/payments: Money",
+}
+mode = st.segmented_control(
+    "Mode", options=list(MODES), format_func=MODES.get, default="scan", required=True,
+    key="mode", label_visibility="collapsed", width="stretch",
+)
+
+image_file = None
+from_upload = False
+
+if mode in ("scan", "camera") and "last_receipt" not in st.session_state:
+    show_previous(previous_receipt())
+    if mode == "scan":
+        image_file = st.file_uploader(
+            "Receipt photo",
+            type=["jpg", "jpeg", "png", "webp", "heic"],
+            key=f"upload_{st.session_state['capture_key']}",
+            help="On iPhone tap Browse files, then Take Photo. Flat receipt, good light, all edges in view.",
+        )
+        from_upload = image_file is not None
+    else:
+        image_file = st.camera_input("Capture with this Mac's camera", key=f"camera_{st.session_state['capture_key']}")
+    st.toggle(
+        "Read as soon as a photo is added",
+        value=st.session_state["auto_mode"],
+        key="auto_mode_toggle",
+        on_change=remember_auto_mode,
+        help="Skips the Read button.",
+    )
 
 if image_file is not None:
     original_bytes = image_file.getvalue()
     digest = sha256(original_bytes)
-    # New photo arrived — reset processed digest so auto mode fires on the new image
-    if digest != st.session_state.get("last_processed_digest"):
-        if "last_receipt" not in st.session_state:
-            st.session_state.pop("last_processed_digest", None)
-    if from_upload:
-        st.image(original_bytes, caption="Uploaded receipt", use_container_width=True)
     if digest in existing_hashes(WORKBOOK_PATH):
-        st.warning("This exact image is already in the workbook. It will not be added again.")
+        st.warning("This exact photo is already in the workbook, so it won't be added again.",
+                   title="Already saved", icon=":material/content_copy:")
+        st.button("Scan another receipt", icon=":material/restart_alt:", on_click=reset_capture, width="stretch")
     else:
-        already_extracted = (
-            st.session_state.get("last_receipt", {}).get("digest") == digest or
-            st.session_state.get("last_processed_digest") == digest
+        auto_mode = st.session_state["auto_mode"]
+        already_read = st.session_state.get("last_processed_digest") == digest
+        trigger = (auto_mode and not already_read) or (
+            not auto_mode and st.button("Read receipt", type="primary", icon=":material/document_scanner:",
+                                        width="stretch")
         )
-        trigger = (
-            not already_extracted and auto_mode
-        ) or (
-            not auto_mode and st.button("Read receipt with local AI", type="primary")
-        )
-        if auto_mode and not already_extracted:
-            st.info("⚡ Auto mode — reading receipt…")
         if trigger:
-            with st.spinner(f"Reading receipt locally with {MODEL}…"):
+            with st.spinner("Reading the receipt on this Mac. This takes about 20 seconds…"):
                 try:
                     t0 = datetime.now()
-                    jpeg = image_to_jpeg_bytes(original_bytes)
-                    extracted = ollama_extract(jpeg)
+                    extracted = ollama_extract(image_to_jpeg_bytes(original_bytes))
                     elapsed = (datetime.now() - t0).total_seconds()
                     auto_save, score, notes = validate_receipt(extracted)
+                    vendor, vendor_notes = VendorBook(VENDORS_FILE).check(extracted)
+                    if vendor_notes:
+                        notes = notes + vendor_notes
+                        auto_save = False
                     dup_id = find_content_duplicate(
-                        WORKBOOK_PATH,
-                        extracted.get("merchant"),
-                        extracted.get("receipt_date"),
-                        num(extracted.get("total"))
+                        WORKBOOK_PATH, extracted.get("merchant"), extracted.get("receipt_date"),
+                        num(extracted.get("total")),
                     )
                     st.session_state["last_processed_digest"] = digest
                     st.session_state["last_receipt"] = {
                         "data": extracted, "digest": digest, "auto_save": auto_save,
                         "score": score, "notes": notes, "workbook": str(WORKBOOK_PATH),
-                        "elapsed": elapsed, "dup_id": dup_id
+                        "elapsed": elapsed, "dup_id": dup_id, "vendor": vendor,
+                        "image": original_bytes if from_upload else None,
                     }
                     st.rerun()
                 except Exception as e:
-                    st.error(str(e))
+                    st.error(str(e), title="Couldn't read the receipt", icon=":material/error:")
+    if from_upload:  # below the Read button so the button stays on screen
+        st.image(original_bytes, width=200, alt="Receipt photo to read")
 
-if "last_receipt" in st.session_state:
+if mode in ("scan", "camera") and "last_receipt" in st.session_state:
     result = st.session_state["last_receipt"]
     data = result["data"]
-    if result["workbook"] != str(WORKBOOK_PATH):
-        st.info("The workbook path changed since this receipt was read. Choose where to save below.")
-
-    dup_id = result.get("dup_id")
-    if dup_id and not result.get("saved"):
-        st.error(f"⚠️ A receipt with the same merchant, date and total is already saved (ID: {dup_id}). Check before saving again.")
-
-    st.subheader("Extracted receipt")
-    elapsed = result.get("elapsed")
-    timing = f" · inference {elapsed:.1f}s" if elapsed else ""
-    st.caption(f"Model confidence estimate: {result['score']:.0%}{timing}")
-
-    receipt_date = data.get("receipt_date") or "unknown"
-    merchant = data.get("merchant") or "unknown vendor"
-
-    def parse_date(d: str):
-        for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%m/%d/%Y"):
-            try:
-                return datetime.strptime(d, fmt)
-            except Exception:
-                pass
-        return None
-
-    def spoken_date(d: str) -> str:
-        dt = parse_date(d)
-        if not dt:
-            return d
-        day = dt.day
-        suffix = "th" if 11 <= day <= 13 else {1:"st",2:"nd",3:"rd"}.get(day % 10, "th")
-        return dt.strftime(f"{day}{suffix} %B %Y")
-
-    def display_date(d: str) -> str:
-        dt = parse_date(d)
-        if not dt:
-            return d
-        return dt.strftime(f"%-d %b, %Y")
-
-    speak_text = f"Receipt date: {spoken_date(receipt_date)}. Merchant: {merchant}."
-    if not result.get("spoken"):
-        import streamlit.components.v1 as components
-        components.html(f"""
-        <script>
-        var u = new SpeechSynthesisUtterance({json.dumps(speak_text)});
-        u.rate = 0.95;
-        window.speechSynthesis.cancel();
-        window.speechSynthesis.speak(u);
-        </script>
-        """, height=0)
-        result["spoken"] = True
-        st.session_state["last_receipt"] = result
-    currency = data.get("currency") or CURRENCY_DEFAULT
+    rkey = result["digest"][:10]
+    merchant = data.get("merchant") or "Unknown vendor"
+    currency = normalise_currency(data.get("currency"))
     total = num(data.get("total"))
-    total_str = f"{currency} {total:,.2f}" if total is not None else "—"
+    read_date = parse_receipt_date(data.get("receipt_date"))
+    category = data.get("category") or "Other"
 
-    st.markdown(f"""
-<div style="display:flex;gap:12px;margin:12px 0;">
-  <div style="flex:1;background:#1e3a5f;border-radius:10px;padding:16px 12px;text-align:center;">
-    <div style="color:#aac4e0;font-size:0.75rem;margin-bottom:4px;">VENDOR</div>
-    <div style="color:#ffffff;font-size:1.1rem;font-weight:700;word-break:break-word;">{merchant}</div>
-  </div>
-  <div style="flex:1;background:#1a4731;border-radius:10px;padding:16px 12px;text-align:center;">
-    <div style="color:#8ecfaf;font-size:0.75rem;margin-bottom:4px;">AMOUNT</div>
-    <div style="color:#4ade80;font-size:1.2rem;font-weight:700;">{total_str}</div>
-  </div>
-  <div style="flex:1;background:#3b2a1a;border-radius:10px;padding:16px 12px;text-align:center;">
-    <div style="color:#d4a96a;font-size:0.75rem;margin-bottom:4px;">DATE</div>
-    <div style="color:#fbbf24;font-size:0.95rem;font-weight:700;">{display_date(receipt_date)}</div>
-  </div>
-</div>
-""", unsafe_allow_html=True)
+    if not result.get("spoken"):
+        when = read_date.strftime("%-d %B %Y") if read_date else (data.get("receipt_date") or "unknown")
+        speak(f"Receipt date: {when}. Merchant: {merchant}.")
+        result["spoken"] = True
 
-    if result["auto_save"]:
-        st.success("Validation passed. This receipt is eligible for automatic saving.")
-        if not result.get("saved"):
-            try:
-                rid = append_to_excel(data, WORKBOOK_PATH, result["digest"], "auto-saved", [])
-                result["saved"] = True
-                result["receipt_id"] = rid
-                st.session_state["last_receipt"] = result
-                cat = data.get("category") or "Other"
-                st.toast(f"✓ Saved · {merchant} · {total_str} · {cat}", icon="✅")
-                import time; time.sleep(1.2)
-                del st.session_state["last_receipt"]
-                st.rerun()
-            except Exception as e:
-                st.error(f"Could not write Excel file: {e}")
-    else:
-        st.warning("Held for review. The app will not automatically save this receipt.")
-        uncertainty_notes = [n for n in result["notes"] if n.startswith("Model reported uncertainties")]
-        validation_notes = [n for n in result["notes"] if not n.startswith("Model reported uncertainties")]
-        if result["score"] < AUTO_SAVE_SCORE:
-            st.write(f"- Confidence estimate ({result['score']:.0%}) is below the {AUTO_SAVE_SCORE:.0%} threshold.")
-        if validation_notes:
-            st.write("**Validation issues:**")
-            for note in validation_notes:
-                st.write(f"- {note}")
-        if uncertainty_notes:
-            st.write("**Model uncertainties:**")
-            for n in uncertainty_notes:
-                raw = n.replace("Model reported uncertainties: ", "")
-                for item in raw.split("; "):
-                    if item.strip():
-                        st.write(f"- {item.strip()}")
-    col_left, col_right = st.columns(2)
-    with col_left:
-        edited_merchant = st.text_input("Merchant", value=str(data.get("merchant") or ""))
-        edited_date = st.text_input("Receipt date (YYYY-MM-DD)", value=str(data.get("receipt_date") or ""))
-        edited_currency = st.text_input("Currency", value=str(data.get("currency") or CURRENCY_DEFAULT))
-    with col_right:
-        inferred_cat = data.get("category") or "Other"
-        all_cats = PREDEFINED_CATEGORIES + (
-            [inferred_cat] if inferred_cat not in PREDEFINED_CATEGORIES else []
-        )
-        default_idx = all_cats.index(inferred_cat) if inferred_cat in all_cats else 0
-        edited_category = st.selectbox(
-            "Category (AI inferred — correct if needed)",
-            options=all_cats,
-            index=default_idx,
-        )
-        st.caption(f"AI classified this as: **{inferred_cat}**")
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        edited_subtotal = st.number_input("Subtotal", min_value=0.0, value=float(num(data.get("subtotal")) or 0.0), step=1.0)
-    with col2:
-        edited_tax = st.number_input("Tax", min_value=0.0, value=float(num(data.get("tax")) or 0.0), step=1.0)
-    with col3:
-        edited_total = st.number_input("Total", min_value=0.0, value=float(num(data.get("total")) or 0.0), step=1.0)
-    st.write("**Line items**")
+    if result["auto_save"] and not result.get("saved"):
+        try:
+            data["currency"] = currency
+            if read_date:
+                data["receipt_date"] = read_date.isoformat()
+            append_to_excel(data, WORKBOOK_PATH, result["digest"], "auto-saved", [])
+            learn_vendor(data, result)
+            st.toast(f"Saved · {merchant} · {money(currency, total)} · {category}", icon=":material/check_circle:")
+            reset_capture()
+            st.rerun()
+        except Exception as e:
+            st.error(f"Could not write the Excel file: {e}", title="Not saved", icon=":material/error:")
+
+    with st.container(border=True):
+        st.subheader(merchant, anchor=False)
+        with st.container(horizontal=True, gap="medium"):
+            st.metric("Amount", money(currency, total), width="content")
+            st.metric("Date", read_date.strftime("%-d %b %Y") if read_date else "Check date", width="content")
+        timing = f" · read in {result['elapsed']:.0f}s" if result.get("elapsed") else ""
+        st.caption(f"{category} · confidence {result['score']:.0%}{timing}")
+        vendor = result.get("vendor")
+        if vendor:
+            bits = [f"Known vendor ({vendor['count']} receipts)"]
+            if vendor.get("read_as") and vendor["read_as"] != vendor["name"]:
+                bits.append(f"printed as “{vendor['read_as']}”")
+            if vendor.get("usual") is not None:
+                bits.append(f"usually K{vendor['usual']:,.0f}")
+            st.caption(":material/storefront: " + " · ".join(bits))
+        else:
+            st.caption(":material/add_business: New vendor. It joins the vendor list when you save.")
+        show_previous(previous_receipt(), read_date)
+
+    if result.get("dup_id"):
+        st.error(f"A receipt with the same merchant, date and total is already saved ({result['dup_id']}).",
+                 title="Possible duplicate", icon=":material/content_copy:")
+
+    reasons = []
+    if result["score"] < AUTO_SAVE_SCORE:
+        reasons.append(f"Confidence {result['score']:.0%} is below {AUTO_SAVE_SCORE:.0%}.")
+    for note in result["notes"]:
+        if note.startswith("Model reported uncertainties"):
+            raw = note.replace("Model reported uncertainties: ", "")
+            reasons += [part.strip() for part in raw.split("; ") if part.strip()]
+        else:
+            reasons.append(note)
+    if not read_date:
+        reasons.append(f"Couldn't read the date ({data.get('receipt_date') or 'missing'}). Pick it below.")
+    if reasons:
+        st.warning("\n".join(f"- {r}" for r in reasons), title="Check these before saving",
+                   icon=":material/fact_check:")
+
+    edited_merchant = st.text_input("Merchant", value=str(data.get("merchant") or ""), key=f"merchant_{rkey}")
+    col_date, col_total = st.columns(2)
+    edited_date = col_date.date_input("Receipt date", value=read_date, format="DD/MM/YYYY", key=f"date_{rkey}")
+    edited_total = col_total.number_input(f"Total ({currency})", min_value=0.0, value=float(total or 0.0),
+                                          step=1.0, format="%.2f", key=f"total_{rkey}")
+    all_cats = PREDEFINED_CATEGORIES + ([category] if category not in PREDEFINED_CATEGORIES else [])
+    edited_category = st.selectbox("Category", options=all_cats, index=all_cats.index(category),
+                                   key=f"category_{rkey}")
+
+    with st.expander("Subtotal, tax and currency", icon=":material/calculate:"):
+        col_sub, col_tax, col_cur = st.columns(3)
+        edited_subtotal = col_sub.number_input("Subtotal", min_value=0.0, value=float(num(data.get("subtotal")) or 0.0),
+                                               step=1.0, key=f"subtotal_{rkey}")
+        edited_tax = col_tax.number_input("Tax", min_value=0.0, value=float(num(data.get("tax")) or 0.0),
+                                          step=1.0, key=f"tax_{rkey}")
+        edited_currency = col_cur.text_input("Currency", value=currency, key=f"currency_{rkey}")
+
     items_df = to_display_frame(data)
-    edited_items = st.data_editor(items_df, num_rows="dynamic", use_container_width=True, key="items_editor")
-    with st.expander("Raw extracted JSON"):
-        st.json(data)
-
-    with st.expander("💬 Give feedback to improve future extractions"):
-        st.caption("Corrections you type here are saved and injected into every future extraction prompt.")
-        fb_text = st.text_area(
-            "Feedback",
-            placeholder='e.g. "FNB is the bank, not the merchant — look for the business name above it"\n"Med One Pharmacy Woodlands is the correct merchant for FNB receipts from Woodlands"\n"Receipts showing K prefix are in ZMW"',
-            key="feedback_input",
-            height=100,
+    with st.expander(f"Line items ({len(items_df)})", icon=":material/format_list_bulleted:"):
+        edited_items = st.data_editor(
+            items_df, num_rows="dynamic", hide_index=True, key=f"items_{rkey}",
+            column_order=["Item", "Quantity", "Line total", "Unit price", "Category", "Tax amount"],
+            column_config={
+                "Item": st.column_config.TextColumn(width="medium"),
+                "Quantity": st.column_config.NumberColumn("Qty", width="small"),
+                "Line total": st.column_config.NumberColumn(format="%.2f", width="small"),
+                "Unit price": st.column_config.NumberColumn(format="%.2f", width="small"),
+                "Tax amount": st.column_config.NumberColumn(format="%.2f", width="small"),
+            },
+            alt="Line items read from the receipt",
         )
-        if st.button("Save feedback", key="save_feedback"):
+
+    if result.get("image"):
+        with st.expander("Photo", icon=":material/image:"):
+            st.image(result["image"], width="stretch", alt="The receipt photo that was read")
+
+    with st.expander("Teach the reader", icon=":material/school:"):
+        st.caption("Corrections typed here are added to every future reading.")
+        fb_text = st.text_area(
+            "Correction",
+            placeholder='e.g. "FNB is the bank, not the merchant — use the business name above it"',
+            key=f"feedback_{rkey}", height=90,
+        )
+        if st.button("Save correction", icon=":material/save:", key=f"save_feedback_{rkey}"):
             if fb_text.strip():
                 add_feedback(fb_text.strip(), merchant=data.get("merchant"))
-                st.success("Saved — will apply to the next extraction.")
+                st.success("Saved. It applies from the next receipt.", icon=":material/check:")
             else:
-                st.warning("Type something first.")
-
+                st.warning("Type the correction first.")
         memory = load_memory()
         if memory["corrections"]:
-            st.write(f"**{len(memory['corrections'])} correction(s) saved:**")
+            st.caption(f"{len(memory['corrections'])} correction(s) saved:")
             for c in reversed(memory["corrections"][-5:]):
-                st.write(f"- *{c['date']}*: {c['feedback']}")
+                st.markdown(f"- *{c['date']}*: {c['feedback']}")
 
-    if not result["auto_save"]:
-        st.markdown("""
-<style>
-#approve-bar { position:fixed; bottom:0; left:0; right:0; z-index:9999;
-  padding:12px 16px; background:#0e1117;
-  border-top:1px solid #333; box-shadow:0 -2px 12px rgba(0,0,0,0.4); }
-#approve-bar button {
-  width:100%; padding:14px; background:#ff4b4b; color:#fff;
-  border:none; border-radius:8px; font-size:1rem; font-weight:700; cursor:pointer; }
-#approve-bar button:active { background:#cc3a3a; }
-.approve-spacer { height: 80px; }
-</style>
-<div class="approve-spacer"></div>
-<div id="approve-bar">
-  <button id="approve-float" onclick="
-    var self = this;
-    self.disabled = true;
-    self.innerText = 'Saving…';
-    var found = false;
-    var allBtns = Array.from(window.parent.document.querySelectorAll('button'));
-    if (!allBtns.length) allBtns = Array.from(document.querySelectorAll('button'));
-    for (var i = 0; i < allBtns.length; i++) {
-      if (allBtns[i].innerText.includes('Approve')) {
-        allBtns[i].dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));
-        found = true;
-        break;
-      }
-    }
-    if (!found) { self.disabled = false; self.innerText = '✓ Approve and Save to Excel'; }
-  ">✓ Approve and Save to Excel</button>
-</div>
-""", unsafe_allow_html=True)
-    if not result["auto_save"] and st.button("Approve and save to Excel", type="primary", key="approve_hidden") and not result.get("saved"):
-        corrected = dict(data)
-        corrected["merchant"] = edited_merchant.strip() or None
-        corrected["receipt_date"] = edited_date.strip() or None
-        corrected["currency"] = edited_currency.strip() or CURRENCY_DEFAULT
-        corrected["category"] = edited_category
-        corrected["subtotal"] = edited_subtotal
-        corrected["tax"] = edited_tax
-        corrected["total"] = edited_total
-        corrected_items = []
-        for _, row in edited_items.iterrows():
-            if pd.isna(row.get("Item")) or not str(row.get("Item")).strip():
-                continue
-            corrected_items.append({
-                "description": str(row.get("Item")),
-                "quantity": num(row.get("Quantity")),
-                "unit_price": num(row.get("Unit price")),
-                "line_total": num(row.get("Line total")),
-                "tax_amount": num(row.get("Tax amount")),
-                "category": None if pd.isna(row.get("Category")) else str(row.get("Category")),
+    with st.expander("Raw AI output", icon=":material/data_object:"):
+        st.json(data)
+
+    with st.bottom:
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.button("Discard", icon=":material/close:", on_click=reset_capture, key=f"discard_{rkey}")
+            approve = st.button("Approve and save", type="primary", icon=":material/check:",
+                                width="stretch", key=f"approve_{rkey}")
+
+    if approve and not result.get("saved"):
+        if edited_date is None:
+            st.error("Pick the receipt date before saving.", title="Date missing", icon=":material/event:")
+        elif edited_total <= 0:
+            st.error("Enter the receipt total before saving.", title="Total missing", icon=":material/payments:")
+        else:
+            corrected = dict(data)
+            corrected.update({
+                "merchant": edited_merchant.strip() or None,
+                "receipt_date": edited_date.isoformat(),
+                "currency": normalise_currency(edited_currency),
+                "category": edited_category,
+                "subtotal": edited_subtotal,
+                "tax": edited_tax,
+                "total": edited_total,
             })
-        corrected["items"] = corrected_items
-        rid = append_to_excel(corrected, WORKBOOK_PATH, result["digest"], "manually-approved", ["User reviewed and approved"])
-        saved_merchant = corrected.get("merchant") or "Receipt"
-        saved_total = f"{corrected.get('currency', CURRENCY_DEFAULT)} {corrected.get('total', 0):,.2f}"
-        st.toast(f"✓ Saved · {saved_merchant} · {saved_total}", icon="✅")
-        import time; time.sleep(1.2)
-        del st.session_state["last_receipt"]
-        st.rerun()
+            corrected_items = []
+            for _, row in edited_items.iterrows():
+                if pd.isna(row.get("Item")) or not str(row.get("Item")).strip():
+                    continue
+                corrected_items.append({
+                    "description": str(row.get("Item")),
+                    "quantity": num(row.get("Quantity")),
+                    "unit_price": num(row.get("Unit price")),
+                    "line_total": num(row.get("Line total")),
+                    "tax_amount": num(row.get("Tax amount")),
+                    "category": None if pd.isna(row.get("Category")) else str(row.get("Category")),
+                })
+            corrected["items"] = corrected_items
+            append_to_excel(corrected, WORKBOOK_PATH, result["digest"], "manually-approved",
+                            ["User reviewed and approved"])
+            learn_vendor(corrected, result)
+            st.toast(f"Saved · {corrected['merchant'] or 'Receipt'} · {money(corrected['currency'], edited_total)}",
+                     icon=":material/check_circle:")
+            reset_capture()
+            st.rerun()
 
-with tab_finance:
-    st.caption("Log deposits and inter-account transfers. Reconcile with expenses later.")
-    fin_sub = st.radio("Entry type", ["💵 Deposit", "🔄 Transfer"], horizontal=True, label_visibility="collapsed")
-    today_str = datetime.now().strftime("%Y-%m-%d")
+if mode == "money":
+    st.caption("Log money coming in and moves between accounts. Reconcile with expenses later.")
+    FIN = {"deposit": ":material/south_west: Deposit", "transfer": ":material/swap_horiz: Transfer"}
+    fin_kind = st.segmented_control("Entry type", options=list(FIN), format_func=FIN.get, default="deposit",
+                                    required=True, key="fin_kind", label_visibility="collapsed", width="stretch")
 
-    if fin_sub == "💵 Deposit":
-        with st.form("deposit_form", clear_on_submit=True):
-            st.subheader("Log a Deposit")
+    if fin_kind == "deposit":
+        with st.form("deposit_form", clear_on_submit=True, border=True):
             col1, col2 = st.columns(2)
-            dep_date = col1.date_input("Date", value=datetime.now()).strftime("%Y-%m-%d")
+            dep_date = col1.date_input("Date", value="today", format="DD/MM/YYYY").strftime("%Y-%m-%d")
             dep_amount = col2.number_input("Amount", min_value=0.0, step=0.01, format="%.2f")
             col3, col4 = st.columns(2)
             dep_currency = col3.selectbox("Currency", ["ZMW", "USD", "ZAR", "GBP"], index=0)
             dep_account = col4.selectbox("Into account", ACCOUNTS)
-            if dep_account == "Other":
-                dep_account = st.text_input("Account name")
-            dep_source = st.text_input("Source / Description", placeholder="e.g. Client payment, Salary, Sale of goods")
+            dep_other = st.text_input("Account name (if Other)")
+            dep_source = st.text_input("Source", placeholder="e.g. Client payment, salary, sale of goods")
             dep_notes = st.text_area("Notes (optional)", height=80)
-            if st.form_submit_button("Save Deposit", type="primary"):
-                if dep_amount > 0 and dep_source.strip():
-                    did = append_deposit(WORKBOOK_PATH, dep_date, dep_amount, dep_currency, dep_account, dep_source.strip(), dep_notes.strip())
-                    st.success(f"✅ Deposit saved — {dep_currency} {dep_amount:,.2f} into {dep_account} ({did})")
+            if st.form_submit_button("Save deposit", type="primary", icon=":material/save:", width="stretch"):
+                account = dep_other.strip() if dep_account == "Other" else dep_account
+                if dep_amount > 0 and dep_source.strip() and account:
+                    did = append_deposit(WORKBOOK_PATH, dep_date, dep_amount, dep_currency, account,
+                                         dep_source.strip(), dep_notes.strip())
+                    st.success(f"{dep_currency} {dep_amount:,.2f} into {account} ({did})", title="Deposit saved",
+                               icon=":material/check_circle:")
                 else:
-                    st.warning("Please enter an amount and a source description.")
-
+                    st.warning("Enter an amount, an account and where the money came from.")
     else:
-        with st.form("transfer_form", clear_on_submit=True):
-            st.subheader("Log a Transfer")
+        with st.form("transfer_form", clear_on_submit=True, border=True):
             col1, col2 = st.columns(2)
-            tr_date = col1.date_input("Date", value=datetime.now()).strftime("%Y-%m-%d")
+            tr_date = col1.date_input("Date", value="today", format="DD/MM/YYYY").strftime("%Y-%m-%d")
             tr_amount = col2.number_input("Amount", min_value=0.0, step=0.01, format="%.2f")
+            tr_currency = st.selectbox("Currency", ["ZMW", "USD", "ZAR", "GBP"], index=0)
             col3, col4 = st.columns(2)
-            tr_currency = col3.selectbox("Currency", ["ZMW", "USD", "ZAR", "GBP"], index=0)
-            tr_from = col4.selectbox("From account", ACCOUNTS)
-            if tr_from == "Other":
-                tr_from = st.text_input("From account name")
-            tr_to = st.selectbox("To account", ACCOUNTS)
-            if tr_to == "Other":
-                tr_to = st.text_input("To account name")
-            tr_notes = st.text_area("Notes (optional)", height=80, placeholder="e.g. Monthly top-up, Float transfer")
-            if st.form_submit_button("Save Transfer", type="primary"):
+            tr_from = col3.selectbox("From account", ACCOUNTS)
+            tr_to = col4.selectbox("To account", ACCOUNTS)
+            tr_notes = st.text_area("Notes (optional)", height=80, placeholder="e.g. Monthly top-up, float transfer")
+            if st.form_submit_button("Save transfer", type="primary", icon=":material/save:", width="stretch"):
                 if tr_amount > 0 and tr_from != tr_to:
-                    tid = append_transfer(WORKBOOK_PATH, tr_date, tr_amount, tr_currency, tr_from, tr_to, tr_notes.strip())
-                    st.success(f"✅ Transfer saved — {tr_currency} {tr_amount:,.2f} from {tr_from} → {tr_to} ({tid})")
+                    tid = append_transfer(WORKBOOK_PATH, tr_date, tr_amount, tr_currency, tr_from, tr_to,
+                                          tr_notes.strip())
+                    st.success(f"{tr_currency} {tr_amount:,.2f} from {tr_from} to {tr_to} ({tid})",
+                               title="Transfer saved", icon=":material/check_circle:")
                 elif tr_from == tr_to:
                     st.warning("From and To accounts must be different.")
                 else:
-                    st.warning("Please enter an amount.")
+                    st.warning("Enter an amount.")
 
-    st.divider()
-    col1, col2 = st.columns(2)
-    with col1:
-        st.write("**Recent deposits**")
+    for label, sheet in (("Recent deposits", "Deposits"), ("Recent transfers", "Transfers")):
+        with st.expander(label, icon=":material/history:"):
+            try:
+                df = workbook_sheet(sheet)
+                if df.empty:
+                    st.caption("Nothing logged yet.")
+                else:
+                    st.dataframe(df.tail(10), hide_index=True, alt=label)
+            except Exception:
+                st.caption("Nothing logged yet.")
+
+if "last_receipt" not in st.session_state and WORKBOOK_PATH.exists():
+    with st.expander("Workbook", icon=":material/table_view:"):
         try:
-            dep_df = pd.read_excel(WORKBOOK_PATH, sheet_name="Deposits")
-            st.dataframe(dep_df.tail(10), use_container_width=True, hide_index=True)
-        except Exception:
-            st.caption("No deposits yet.")
-    with col2:
-        st.write("**Recent transfers**")
-        try:
-            tr_df = pd.read_excel(WORKBOOK_PATH, sheet_name="Transfers")
-            st.dataframe(tr_df.tail(10), use_container_width=True, hide_index=True)
-        except Exception:
-            st.caption("No transfers yet.")
-
-st.divider()
-st.subheader("Workbook")
-st.write(f"Excel file: `{WORKBOOK_PATH}`")
-if WORKBOOK_PATH.exists():
-    try:
-        receipts_df = pd.read_excel(WORKBOOK_PATH, sheet_name="Receipts")
-        items_df = pd.read_excel(WORKBOOK_PATH, sheet_name="Items")
-        col1, col2 = st.columns(2)
-        col1.metric("Receipts recorded", max(0, len(receipts_df)))
-        col2.metric("Line items recorded", max(0, len(items_df)))
-
-        if "category" in receipts_df.columns and len(receipts_df) > 0:
-            with st.expander("Spending by category"):
-                cat_summary = (
-                    receipts_df.groupby("category")["total"]
-                    .agg(count="count", total="sum")
-                    .reset_index()
-                    .sort_values("total", ascending=False)
+            receipts_df = workbook_sheet("Receipts")
+            items_count = len(workbook_sheet("Items"))
+            with st.container(horizontal=True):
+                st.metric("Receipts", len(receipts_df), border=True)
+                st.metric("Line items", items_count, border=True)
+            st.caption(f"Saved to `{WORKBOOK_PATH}`")
+            if len(receipts_df):
+                st.markdown("**Latest receipts**")
+                st.dataframe(
+                    receipts_df.tail(8).iloc[::-1],
+                    hide_index=True,
+                    column_order=["receipt_date", "total", "merchant", "category"],
+                    column_config={
+                        "receipt_date": "Date",
+                        "merchant": "Merchant",
+                        "total": st.column_config.NumberColumn("Total", format="%.2f"),
+                        "category": "Category",
+                    },
+                    alt="Most recently saved receipts",
                 )
-                cat_summary.columns = ["Category", "Receipts", "Total (ZMW)"]
-                st.dataframe(cat_summary, use_container_width=True, hide_index=True)
-
-        with st.expander("Recent receipts"):
-            st.dataframe(receipts_df.tail(10), use_container_width=True)
-        with st.expander("Recent line items"):
-            st.dataframe(items_df.tail(20), use_container_width=True)
-    except Exception as e:
-        st.info(f"Workbook preview unavailable: {e}")
+                vendor_rows = [
+                    {"Vendor": v["name"], "Receipts": v.get("count", 0),
+                     "Usually": VendorBook.usual_amount(v), "Category": VendorBook.usual_category(v),
+                     "Also printed as": "; ".join(v.get("aliases", []))}
+                    for v in VendorBook(VENDORS_FILE).vendors
+                ]
+                if vendor_rows:
+                    st.markdown(f"**Vendors ({len(vendor_rows)})**")
+                    st.dataframe(
+                        pd.DataFrame(vendor_rows).sort_values("Receipts", ascending=False),
+                        hide_index=True,
+                        column_config={"Usually": st.column_config.NumberColumn(format="%.0f")},
+                        alt="Known vendors with their usual amount and other spellings",
+                    )
+                if "category" in receipts_df.columns:
+                    st.markdown("**Spending by category**")
+                    summary = (receipts_df.groupby("category")["total"].agg(count="count", total="sum")
+                               .reset_index().sort_values("total", ascending=False))
+                    st.dataframe(
+                        summary, hide_index=True,
+                        column_config={
+                            "category": "Category",
+                            "count": "Receipts",
+                            "total": st.column_config.NumberColumn("Total (ZMW)", format="%.2f"),
+                        },
+                        alt="Spending by category",
+                    )
+        except Exception as e:
+            st.caption(f"Workbook preview unavailable: {e}")

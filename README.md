@@ -93,11 +93,19 @@ Opens at `http://localhost:8501`. Allow camera access when the browser asks.
 2. Capture it with the camera widget or upload a photo
 3. The app reads it with the local model and shows what it extracted
 4. If confidence and validation checks pass, it saves automatically
-5. Otherwise it holds it for review, fix anything wrong and hit **Approve and save to Excel**
+5. Otherwise it holds it for review, fix anything wrong and hit **Approve and save**
 
 The workbook lands at `~/ReceiptReader/receipts.xlsx` by default. You can change the path in the sidebar.
 
-The feedback section (under each extracted receipt) lets you teach it things like which bank name to ignore or what a specific merchant is actually called. Those corrections get injected into every future extraction.
+The review screen shows the previously saved receipt's date and vendor, with a badge saying whether the new one is earlier or later, so you can keep the paper pile in date order. Dates are saved as `YYYY-MM-DD` and currency as `ZMW`.
+
+The "Teach the reader" section (under each extracted receipt) lets you teach it things like which bank name to ignore or what a specific merchant is actually called. Those corrections get injected into every future extraction.
+
+### Vendor list
+
+`~/ReceiptReader/vendors.json` holds every vendor seen so far: its proper name, the other ways receipts print it, and how much it usually costs. It grows with each saved receipt (`vendors.py`). The model gets the list before it reads a photo, and afterwards the app maps the merchant to the proper name and flags a total that doesn't fit the vendor's usual amount (for example a fuel receipt read as K2,394 when that station is usually K500).
+
+A usual amount is only a check. It is never used to fill in a total the model couldn't read; that stays blank for you to type from the paper. Bank and card names (FNB, Zanaco, Visa...) are never treated as vendors.
 
 ---
 

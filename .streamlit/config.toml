@@ -1,0 +1,13 @@
+[client]
+toolbarMode = "minimal"
+
+[theme]
+baseRadius = "0.75rem"
+paddingTop = "1.5rem"
+metricValueFontSize = "1.6rem"
+
+[theme.light]
+primaryColor = "#15803d"
+
+[theme.dark]
+primaryColor = "#22c55e"
